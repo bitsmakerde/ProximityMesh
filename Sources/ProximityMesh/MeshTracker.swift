@@ -487,7 +487,9 @@ public actor MeshTracker {
             }
 
             guard indicesPerFace == 3 else {
-                fallbackVertices.forEach { appendPoint($0, isEdge: true) }
+                for vertex in fallbackVertices {
+                    appendPoint(vertex, isEdge: true)
+                }
                 continue
             }
 
