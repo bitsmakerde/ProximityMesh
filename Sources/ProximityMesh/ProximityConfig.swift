@@ -37,6 +37,7 @@ public struct ProximityConfig: Sendable {
     public var pointOpacity: Float
 
     /// Maximum number of points to display simultaneously (default: 8000).
+    /// Also sizes the marker mesh buffers, which are allocated once per point style.
     public var maxPointCount: Int
 
     /// Interval between visualization updates in seconds (default: 0.1 / 10Hz).
