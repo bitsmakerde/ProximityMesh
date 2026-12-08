@@ -99,7 +99,7 @@ public final class PointCloudVisualizer {
         let pointCount = min(points.count, config.maxPointCount)
         let totalVertices = pointCount * verticesPerPoint
         let totalIndices = pointCount * indicesPerPoint
-        let axes = billboardAxes(forward: viewpoint.forward)
+        let axes = BillboardGeometry.axes(forward: viewpoint.forward)
 
         var meshPositions: [SIMD3<Float>] = []
         var meshNormals: [SIMD3<Float>] = []
@@ -155,29 +155,5 @@ public final class PointCloudVisualizer {
 
         let sortGroup = ModelSortGroup(depthPass: .postPass)
         entity.components.set(ModelSortGroupComponent(group: sortGroup, order: 10_000))
-    }
-
-    private func billboardAxes(forward rawForward: SIMD3<Float>) -> (
-        right: SIMD3<Float>,
-        up: SIMD3<Float>,
-        normal: SIMD3<Float>
-    ) {
-        let fallbackForward = SIMD3<Float>(0, 0, -1)
-        let forward = if simd_length_squared(rawForward) > 0.0001 {
-            simd_normalize(rawForward)
-        } else {
-            fallbackForward
-        }
-
-        let worldUp = SIMD3<Float>(0, 1, 0)
-        var right = simd_cross(forward, worldUp)
-        if simd_length_squared(right) < 0.0001 {
-            right = SIMD3<Float>(1, 0, 0)
-        } else {
-            right = simd_normalize(right)
-        }
-
-        let up = simd_normalize(simd_cross(right, forward))
-        return (right: right, up: up, normal: -forward)
     }
 }
