@@ -1,20 +1,23 @@
 import RealityKit
 import CoreGraphics
+import Metal
 import simd
 
 /// Renders nearby mesh samples as camera-facing 2D markers.
 /// Bakes each distance band into one mesh to keep draw calls low.
+/// Each mesh is a `LowLevelMesh` allocated once for `maxPointCount` points and refilled in place per update.
 @MainActor
 public final class PointCloudVisualizer {
     public let rootEntity = Entity()
 
+    private struct StyleMesh {
+        let entity: ModelEntity
+        let mesh: LowLevelMesh
+    }
+
     private let config: ProximityConfig
     private let materials: [ProximityPointStyle: UnlitMaterial]
-    private var meshEntities: [ProximityPointStyle: ModelEntity] = [:]
-
-    private let verticesPerPoint = 4
-    private let indicesPerPoint = 6
-    private let templateIndices: [UInt32] = [0, 2, 1, 0, 3, 2]
+    private var styleMeshes: [ProximityPointStyle: StyleMesh] = [:]
 
     public init(config: ProximityConfig) {
         self.config = config
@@ -43,8 +46,8 @@ public final class PointCloudVisualizer {
     /// Updates the point cloud to display at the given world-space positions.
     public func update(points: [ProximityPoint], viewpoint: ProximityViewpoint) {
         guard !points.isEmpty else {
-            for entity in meshEntities.values {
-                entity.isEnabled = false
+            for styleMesh in styleMeshes.values {
+                styleMesh.entity.isEnabled = false
             }
             return
         }
@@ -57,10 +60,10 @@ public final class PointCloudVisualizer {
 
     /// Removes all points and clears the mesh.
     public func clear() {
-        for entity in meshEntities.values {
-            entity.removeFromParent()
+        for styleMesh in styleMeshes.values {
+            styleMesh.entity.removeFromParent()
         }
-        meshEntities.removeAll()
+        styleMeshes.removeAll()
     }
 
     private static func makeMaterials(config: ProximityConfig) -> [ProximityPointStyle: UnlitMaterial] {
@@ -92,62 +95,66 @@ public final class PointCloudVisualizer {
 
     private func update(style: ProximityPointStyle, points: [ProximityPoint], viewpoint: ProximityViewpoint) {
         guard !points.isEmpty else {
-            meshEntities[style]?.isEnabled = false
+            styleMeshes[style]?.entity.isEnabled = false
             return
         }
 
-        let pointCount = min(points.count, config.maxPointCount)
-        let totalVertices = pointCount * verticesPerPoint
-        let totalIndices = pointCount * indicesPerPoint
-        let axes = BillboardGeometry.axes(forward: viewpoint.forward)
-
-        var meshPositions: [SIMD3<Float>] = []
-        var meshNormals: [SIMD3<Float>] = []
-        var meshIndices: [UInt32] = []
-        meshPositions.reserveCapacity(totalVertices)
-        meshNormals.reserveCapacity(totalVertices)
-        meshIndices.reserveCapacity(totalIndices)
-
-        for i in 0..<pointCount {
-            let point = points[i]
-            let radius = point.radius
-            let center = point.position
-            let baseVertex = UInt32(i * verticesPerPoint)
-
-            meshPositions.append(center + axes.up * radius)
-            meshPositions.append(center + axes.right * radius)
-            meshPositions.append(center - axes.up * radius)
-            meshPositions.append(center - axes.right * radius)
-
-            for _ in 0..<verticesPerPoint {
-                meshNormals.append(axes.normal)
-            }
-
-            for idx in templateIndices {
-                meshIndices.append(idx + baseVertex)
-            }
-        }
-
-        var meshDescriptor = MeshDescriptor(name: "ProximityBillboards")
-        meshDescriptor.positions = MeshBuffers.Positions(meshPositions)
-        meshDescriptor.normals = MeshBuffers.Normals(meshNormals)
-        meshDescriptor.primitives = .triangles(meshIndices)
-
         do {
-            if let existing = meshEntities[style] {
-                let resource = try MeshResource.generate(from: [meshDescriptor])
-                try existing.model?.mesh.replace(with: resource.contents)
-                existing.isEnabled = true
+            if let existing = styleMeshes[style] {
+                Self.fill(existing.mesh, with: points, viewpoint: viewpoint)
+                existing.entity.isEnabled = true
             } else {
-                let resource = try MeshResource.generate(from: [meshDescriptor])
+                let mesh = try Self.makeBillboardMesh(pointCapacity: config.maxPointCount)
+                Self.fill(mesh, with: points, viewpoint: viewpoint)
+                let resource = try MeshResource(from: mesh)
                 let entity = ModelEntity(mesh: resource, materials: [materials[style] ?? UnlitMaterial()])
                 configureOverlayRendering(for: entity)
                 rootEntity.addChild(entity)
-                meshEntities[style] = entity
+                styleMeshes[style] = StyleMesh(entity: entity, mesh: mesh)
             }
         } catch {
             print("PointCloudVisualizer: Failed to build billboard mesh: \(error)")
         }
+    }
+
+    private static func makeBillboardMesh(pointCapacity: Int) throws -> LowLevelMesh {
+        var descriptor = LowLevelMesh.Descriptor()
+        descriptor.vertexAttributes = [
+            .init(semantic: .position, format: .float3, offset: MemoryLayout<BillboardVertex>.offset(of: \.position)!),
+            .init(semantic: .normal, format: .float3, offset: MemoryLayout<BillboardVertex>.offset(of: \.normal)!)
+        ]
+        descriptor.vertexLayouts = [.init(bufferIndex: 0, bufferStride: MemoryLayout<BillboardVertex>.stride)]
+        descriptor.vertexCapacity = pointCapacity * BillboardGeometry.verticesPerPoint
+        descriptor.indexCapacity = pointCapacity * BillboardGeometry.indicesPerPoint
+        descriptor.indexType = .uint32
+
+        let mesh = try LowLevelMesh(descriptor: descriptor)
+        let indices = BillboardGeometry.indices(pointCapacity: pointCapacity)
+        mesh.withUnsafeMutableIndices { rawIndices in
+            indices.withUnsafeBytes { rawIndices.copyMemory(from: $0) }
+        }
+        return mesh
+    }
+
+    /// Rewrites only the vertex buffer; the quad index pattern stays fixed.
+    private static func fill(_ mesh: LowLevelMesh, with points: [ProximityPoint], viewpoint: ProximityViewpoint) {
+        let axes = BillboardGeometry.axes(forward: viewpoint.forward)
+        let vertexCapacity = mesh.vertexCapacity
+        var quads = BillboardQuads(pointCount: 0, bounds: .empty)
+
+        // Every vertex referenced by the part below is rewritten, so the previous contents are not needed.
+        mesh.replaceUnsafeMutableBytes(bufferIndex: 0) { rawVertices in
+            let vertices = rawVertices.bindMemory(to: BillboardVertex.self)
+            quads = BillboardGeometry.writeQuads(
+                for: points,
+                axes: axes,
+                into: UnsafeMutableBufferPointer(rebasing: vertices.prefix(vertexCapacity))
+            )
+        }
+
+        mesh.parts.replaceAll([
+            LowLevelMesh.Part(indexCount: quads.indexCount, topology: .triangle, bounds: quads.bounds)
+        ])
     }
 
     private func configureOverlayRendering(for entity: ModelEntity) {
