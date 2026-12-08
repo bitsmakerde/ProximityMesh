@@ -9,5 +9,6 @@ let package = Package(
     ],
     targets: [
         .target(name: "ProximityMesh"),
+        .testTarget(name: "ProximityMeshTests", dependencies: ["ProximityMesh"]),
     ]
 )
